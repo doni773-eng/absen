@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Absensi Siswa - Offline-first</title>
+  <style>
+    :root{--accent:#2563eb}
+    body{font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:16px;color:#111}
+    header{display:flex;align-items:center;gap:12px}
+    h1{margin:0;font-size:20px}
+    .card{border:1px solid #e5e7eb;padding:12px;border-radius:8px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,0.03)}
+    textarea{width:100%;min-height:80px}
+    table{width:100%;border-collapse:collapse;margin-top:8px}
+    th,td{border:1px solid #eee;padding:6px;text-align:left}
+    select{padding:4px}
+    button{background:var(--accent);color:white;border:none;padding:8px 10px;border-radius:6px;cursor:pointer}
+    button.secondary{background:#6b7280}
+    .row{display:flex;gap:8px;align-items:center}
+    .muted{color:#6b7280;font-size:13px}
+    .status-dot{width:10px;height:10px;border-radius:50%;display:inline-block;margin-right:6px}
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Absensi Siswa (Offline-ready)</h1>
+      <div class="muted">Tambah nama banyak sekaligus (paste), isi absen, simpan — otomatis akan mengirim saat online.</div>
+    </div>
+  </header>
+
+  <section style="margin-top:12px" class="card">
+    <h3>1) Tambah Siswa (bulk)</h3>
+    <div class="row">
+      <textarea id="bulkNames" placeholder="Masukkan nama siswa, satu per baris. Anda juga bisa upload .csv dengan kolom 'name'"></textarea>
+    </div>
+    <div style="margin-top:8px" class="row">
+      <input type="file" id="csvFile" accept=".csv" />
+      <button id="importBtn">Import / Tambah</button>
+      <button id="clearStudents" class="secondary">Hapus semua siswa (local)</button>
+    </div>
+  </section>
+
+  <section style="margin-top:12px" class="card">
+    <h3>2) Daftar Hadir</h3>
+    <div class="row" style="margin-bottom:8px">
+      <label for="date">Tanggal:</label>
+      <input type="date" id="date" />
+      <button id="loadBtn" class="secondary">Muat Daftar</button>
+      <button id="saveBtn">Simpan Absen (local)</button>
+      <button id="syncBtn">Sync Now</button>
+      <div id="onlineIndicator" class="muted">Status: <span id="onlineText">?</span></div>
+    </div>
+
+    <div id="tableWrap"></div>
+  </section>
+
+  <section style="margin-top:12px" class="card">
+    <h3>3) Log & Queue</h3>
+    <div class="muted">Baris yang belum tersinkron akan dikirim otomatis saat ada koneksi.</div>
+    <pre id="log" style="height:120px;overflow:auto;background:#f9fafb;padding:8px"></pre>
+  </section>
+
+  <script>
+  // =========================
+  // CONFIG
+  // =========================
+  // GANTI dengan URL Web App Apps Script Anda (lihat penjelasan di chat)
+  const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/YOUR_SCRIPT_ID/exec';
+
+  // Attendance statuses (Indonesia)
+  const STATUSES = [
+    {value:'hadir', label:'Hadir'},
+    {value:'izin', label:'Izin'},
+    {value:'sakit', label:'Sakit'},
+    {value:'alpa', label:'Alpa'}
+  ];
+
+  // =========================
+  // SIMPLE INDEXEDDB WRAPPER
+  // =========================
+  function openDB(){
+    return new Promise((resolve,reject)=>{
+      const req = indexedDB.open('attendance-db',1);
+      req.onupgradeneeded = e => {
+        const db = e.target.result;
+        if(!db.objectStoreNames.contains('students')){
+          const s = db.createObjectStore('students',{keyPath:'id'});
+        }
+        if(!db.objectStoreNames.contains('attendances')){
+          const a = db.createObjectStore('attendances',{keyPath:'id'});
+          a.createIndex('synced','synced',{unique:false});
+          a.createIndex('date','date',{unique:false});
+        }
+      };
+      req.onsuccess = e => resolve(e.target.result);
+      req.onerror = e => reject(e.target.error);
+    });
+  }
+
+  function idbTransaction(storeName, mode='readonly'){
+    return openDB().then(db=>db.transaction(storeName,mode).objectStore(storeName));
+  }
+
+  async function addStudent(name){
+    const store = await idbTransaction('students','readwrite');
+    const id = 's-'+Date.now()+'-'+Math.random().toString(36).slice(2,7);
+    return new Promise((res,rej)=>{
+      const req = store.add({id,name});
+      req.onsuccess = ()=>res({id,name});
+      req.onerror = e=>rej(e);
+    });
+  }
+
+  async function getAllStudents(){
+    const store = await idbTransaction('students');
+    return new Promise((res,rej)=>{
+      const req = store.getAll();
+      req.onsuccess = ()=>res(req.result || []);
+      req.onerror = e=>rej(e);
+    });
+  }
+
+  async function clearStudents(){
+    const store = await idbTransaction('students','readwrite');
+    return new Promise((res,rej)=>{
+      const req = store.clear();
+      req.onsuccess = ()=>res();
+      req.onerror = e=>rej(e);
+    });
+  }
+
+  async function saveAttendanceBatch(rows){
+    const store = await idbTransaction('attendances','readwrite');
+    return Promise.all(rows.map(r=>new Promise((res,rej)=>{
+      const entry = Object.assign({id:'a-'+Date.now()+'-'+Math.random().toString(36).slice(2,7), synced:false, createdAt: new Date().toISOString()}, r);
+      const req = store.add(entry);
+      req.onsuccess = ()=>res(entry);
+      req.onerror = e=>rej(e);
+    })));
+  }
+
+  async function getUnsynced(){
+    const db = await openDB();
+    return new Promise((res,rej)=>{
+      const tx = db.transaction('attendances');
+      const store = tx.objectStore('attendances');
+      const idx = store.index('synced');
+      const req = idx.getAll(false);
+      req.onsuccess = ()=>res(req.result || []);
+      req.onerror = e=>rej(e);
+    });
+  }
+
+  async function markSynced(ids){
+    const db = await openDB();
+    return new Promise((res,rej)=>{
+      const tx = db.transaction('attendances','readwrite');
+      const store = tx.objectStore('attendances');
+      let count = ids.length;
+      ids.forEach(id=>{
+        const g = store.get(id);
+        g.onsuccess = ()=>{
+          const obj = g.result;
+          if(obj){ obj.synced = true; obj.syncedAt = new Date().toISOString(); store.put(obj); }
+          if(--count===0) res(true);
+        };
+        g.onerror = e=>{
+          if(--count===0) res(true);
+        };
+      });
+    });
+  }
+
+  // =========================
+  // UI helpers
+  // =========================
+  const dateInput = document.getElementById('date');
+  const onlineText = document.getElementById('onlineText');
+  const tableWrap = document.getElementById('tableWrap');
+  const logEl = document.getElementById('log');
+
+  function log(msg){
+    const line = '['+new Date().toLocaleString()+'] '+msg+"\n";
+    logEl.textContent = line + logEl.textContent;
+  }
+
+  function setOnlineStatus(){
+    const online = navigator.onLine;
+    onlineText.textContent = online ? 'Online' : 'Offline';
+    onlineText.style.color = online ? 'green' : 'red';
+  }
+
+  async function renderTableFor(dateStr){
+    const students = await getAllStudents();
+    // Build table
+    if(!students.length){ tableWrap.innerHTML = '<div class="muted">Belum ada siswa. Tambah melalui area "Tambah Siswa".</div>'; return; }
+    let html = '<table><thead><tr><th>No</th><th>Nama</th><th>Status</th></tr></thead><tbody>';
+    students.forEach((s,i)=>{
+      html += `<tr data-id="${s.id}"><td>${i+1}</td><td>${escapeHtml(s.name)}</td><td>`;
+      html += `<select data-id="${s.id}" class="statusSel">`;
+      STATUSES.forEach(st=>{
+        html += `<option value="${st.value}">${st.label}</option>`;
+      });
+      html += `</select>`;
+      html += '</td></tr>';
+    });
+    html += '</tbody></table>';
+    tableWrap.innerHTML = html;
+  }
+
+  function escapeHtml(text){ return (text+'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"})[c]); }
+
+  // =========================
+  // Bulk import + CSV
+  // =========================
+  document.getElementById('importBtn').addEventListener('click', async ()=>{
+    const raw = document.getElementById('bulkNames').value.trim();
+    if(!raw) return alert('Masukkan nama terlebih dulu (satu per baris)');
+    const lines = raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    for(const name of lines){ await addStudent(name); }
+    document.getElementById('bulkNames').value='';
+    log('Import '+lines.length+' siswa');
+    await renderTableFor(dateInput.value || new Date().toISOString().slice(0,10));
+  });
+
+  document.getElementById('csvFile').addEventListener('change', async (e)=>{
+    const f = e.target.files[0];
+    if(!f) return;
+    const txt = await f.text();
+    // naive csv: read lines, use first column as name
+    const lines = txt.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+    // if header, attempt to detect 'name'
+    let start=0; if(lines[0].toLowerCase().includes('name')) start=1;
+    const added=[];
+    for(let i=start;i<lines.length;i++){ const parts = lines[i].split(/,|;/).map(p=>p.trim()); if(parts[0]){ await addStudent(parts[0]); added.push(parts[0]); } }
+    log('CSV import '+added.length+' siswa');
+    await renderTableFor(dateInput.value || new Date().toISOString().slice(0,10));
+  });
+
+  document.getElementById('clearStudents').addEventListener('click', async ()=>{
+    if(!confirm('Yakin hapus semua siswa (local)?')) return;
+    await clearStudents();
+    log('Semua siswa dihapus (local)');
+    renderTableFor(dateInput.value || new Date().toISOString().slice(0,10));
+  });
+
+  // =========================
+  // Save attendance locally & queue
+  // =========================
+  document.getElementById('saveBtn').addEventListener('click', async ()=>{
+    const dateStr = dateInput.value || new Date().toISOString().slice(0,10);
+    const sels = Array.from(document.querySelectorAll('.statusSel'));
+    if(!sels.length) return alert('Muat daftar siswa terlebih dahulu');
+    const rows = sels.map(s=>({date:dateStr, studentId:s.dataset.id, name: s.closest('tr').querySelector('td:nth-child(2)').textContent.trim(), status: s.value}));
+    await saveAttendanceBatch(rows);
+    log('Simpan '+rows.length+' baris absen (local queue) untuk '+dateStr);
+    trySync();
+  });
+
+  // manual load
+  document.getElementById('loadBtn').addEventListener('click', ()=>renderTableFor(dateInput.value || new Date().toISOString().slice(0,10)));
+
+  // sync now
+  document.getElementById('syncBtn').addEventListener('click', ()=>trySync(true));
+
+  // =========================
+  // SYNC FUNCTION
+  // =========================
+  async function trySync(force=false){
+    if(!navigator.onLine){ log('Tidak ada koneksi - data tetap di queue'); return; }
+    const unsynced = await getUnsynced();
+    if(!unsynced.length){ if(force) log('Tidak ada data untuk disinkronkan'); return; }
+    // send in batch
+    log('Mulai sinkronisasi '+unsynced.length+' baris...');
+    try{
+      const payload = {rows: unsynced.map(r=>({date:r.date, name:r.name, status:r.status, studentId:r.studentId, createdAt:r.createdAt, id:r.id}))};
+      const res = await fetch(APPS_SCRIPT_URL, {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify(payload)
+      });
+      if(!res.ok) throw new Error('HTTP '+res.status);
+      const json = await res.json().catch(()=>null);
+      // assume success
+      const ids = unsynced.map(u=>u.id);
+      await markSynced(ids);
+      log('Sinkronisasi berhasil: ' + ids.length + ' baris');
+    }catch(err){
+      log('Sinkron gagal: '+err.message+' — data tetap disimpan lokal');
+    }
+  }
+
+  // auto-sync on online
+  window.addEventListener('online', ()=>{ setOnlineStatus(); log('Online — mencoba sinkron...'); trySync(); });
+  window.addEventListener('offline', ()=>{ setOnlineStatus(); log('Offline'); });
+
+  // =========================
+  // INIT
+  // =========================
+  (async function init(){
+    setOnlineStatus();
+    // default date = today
+    dateInput.value = new Date().toISOString().slice(0,10);
+    await renderTableFor(dateInput.value);
+    log('Aplikasi siap');
+    // try to sync queued items on start if online
+    if(navigator.onLine) trySync();
+
+    // Register service worker (optional) — recommended to put sw.js at root when deploying
+    if('serviceWorker' in navigator){
+      try{
+        // We include sw code below as a string; in production you should put sw.js as a separate file in site root.
+        const swCode = `
+          const CACHE_NAME = 'attendance-static-v1';
+          const FILES_TO_CACHE = ['/', location.pathname, location.origin + location.pathname];
+          self.addEventListener('install', event => {
+            event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(FILES_TO_CACHE)).then(()=>self.skipWaiting()));
+          });
+          self.addEventListener('activate', event => { event.waitUntil(self.clients.claim()); });
+          self.addEventListener('fetch', event => {
+            if(event.request.method !== 'GET') return;
+            event.respondWith(caches.match(event.request).then(resp=>resp || fetch(event.request).then(fetchResp=>{
+              return caches.open(CACHE_NAME).then(cache=>{ cache.put(event.request, fetchResp.clone()); return fetchResp; });
+            })).catch(()=>caches.match('/')));
+          });
+        `;
+        const blob = new Blob([swCode], {type: 'application/javascript'});
+        const swUrl = URL.createObjectURL(blob);
+        const reg = await navigator.serviceWorker.register(swUrl);
+        log('Service worker terdaftar (dengan blob). Ingat: di beberapa browser pendaftaran via blob dibatasi. Jika gagal, silakan buat file sw.js di root dan daftarkan biasa.');
+      }catch(e){
+        console.warn('ServiceWorker register failed', e);
+        log('Registrasi service worker gagal — jika mau offline penuh, upload file sw.js ke server kemudian daftarkan.');
+      }
+    }
+  })();
+
+  // =========================
+  // UTIL: simple fetch wrapper to test endpoint (not used directly above)
+  // =========================
+  async function testEndpoint(){
+    try{ const r = await fetch(APPS_SCRIPT_URL); return r.status; }catch(e){ return null; }
+  }
+
+  </script>
+</body>
+</html>
+
+<!--
+SW.JS (OPTIONAL - bila Anda ingin sw.js terpisah; saat deploy letakkan di root dan daftarkan dengan navigator.serviceWorker.register('/sw.js')
+--- sw.js content (copy ke file terpisah 'sw.js'):
+
+const CACHE_NAME = 'attendance-static-v1';
+const FILES_TO_CACHE = ['/', '/index.html'];
+self.addEventListener('install', event => {
+  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(FILES_TO_CACHE)).then(()=>self.skipWaiting()));
+});
+self.addEventListener('activate', event => { event.waitUntil(self.clients.claim()); });
+self.addEventListener('fetch', event => {
+  if(event.request.method !== 'GET') return;
+  event.respondWith(caches.match(event.request).then(resp=>resp || fetch(event.request).then(fetchResp=>{
+    return caches.open(CACHE_NAME).then(cache=>{ cache.put(event.request, fetchResp.clone()); return fetchResp; });
+  })).catch(()=>caches.match('/')));
+});
+
+-->
